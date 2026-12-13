@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         BRSUPER HUB — Snapshot Extractor
 // @namespace    brsuper-snapshot
-// @version      1.0.0
+// @version      1.1.0
 // @description  Captura páginas reais (IXC, Withub, WhatsApp) para o Playground de testes
 // @author       BRSUPER
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
 // @connect      *
@@ -15,7 +17,8 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
+  const API_BASE = 'https://brsuper-snapshot.vercel.app';
   const BTN_ID = 'brhub-snap-btn';
   const PANEL_ID = 'brhub-snap-panel';
 
@@ -46,7 +49,8 @@
       border-radius:8px;color:#e6ebf2;font:12px Consolas,ui-monospace,monospace;
       box-sizing:border-box;
     }
-    #${PANEL_ID} input[type=text]:focus{outline:none;border-color:#5b8cff}
+    #${PANEL_ID} input[type=text]:focus,
+    #${PANEL_ID} input[type=password]:focus{outline:none;border-color:#5b8cff}
     #${PANEL_ID} .opt{display:flex;align-items:center;gap:6px;margin:6px 0;color:#9aa6bb;font-size:11px}
     #${PANEL_ID} .actions{display:flex;gap:8px;margin-top:14px}
     #${PANEL_ID} button{
@@ -82,6 +86,10 @@
       <input type="text" id="snap-name" placeholder="ixc_busca_cliente">
       <label>URL base (para links relativos)</label>
       <input type="text" id="snap-base" value="${location.origin}">
+      <label>Token de ingestão da API</label>
+      <input type="password" id="snap-token" autocomplete="off" placeholder="Cole seu SNAPSHOT_INGEST_TOKEN">
+      <div class="opt"><input type="checkbox" id="opt-api" checked><span>Enviar para API / Supabase</span></div>
+      <div class="opt"><input type="checkbox" id="opt-download" checked><span>Baixar cópia local</span></div>
       <div class="opt"><input type="checkbox" id="opt-img" checked><span>Inlinar imagens em base64</span></div>
       <div class="opt"><input type="checkbox" id="opt-css" checked><span>Inlinar CSS externo</span></div>
       <div class="opt"><input type="checkbox" id="opt-strip"><span>Remover scripts (recomendado p/ SPA)</span></div>
@@ -98,6 +106,11 @@
 
     document.getElementById('snap-close').onclick = () => panel.classList.remove('show');
     document.getElementById('snap-go').onclick = run;
+    const tokenInput = document.getElementById('snap-token');
+    try { tokenInput.value = GM_getValue('brhub_snapshot_ingest_token', ''); } catch {}
+    tokenInput.addEventListener('change', () => {
+      try { GM_setValue('brhub_snapshot_ingest_token', tokenInput.value.trim()); } catch {}
+    });
   }
 
   function togglePanel() {
@@ -256,6 +269,90 @@
     return manifest;
   }
 
+
+  // ============ API INGEST ============ 
+  function gmRequest(options) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        ...options,
+        timeout: 60000,
+        onload: (response) => {
+          if (response.status >= 200 && response.status < 300) {
+            resolve(response);
+          } else {
+            reject(new Error(`HTTP ${response.status}: ${String(response.responseText || '').slice(0, 300)}`));
+          }
+        },
+        onerror: () => reject(new Error('Falha de rede na requisição.')),
+        ontimeout: () => reject(new Error('Tempo limite da requisição excedido.'))
+      });
+    });
+  }
+
+  async function apiPost(path, token, payload) {
+    const response = await gmRequest({
+      method: 'POST',
+      url: API_BASE + path,
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Content-Type': 'application/json'
+      },
+      data: JSON.stringify(payload)
+    });
+    try { return JSON.parse(response.responseText || '{}'); }
+    catch { throw new Error('A API retornou uma resposta inválida.'); }
+  }
+
+  async function uploadSignedFile(upload, blob, label) {
+    if (!upload || !upload.url) throw new Error('URL assinada ausente para ' + label + '.');
+    log('Enviando ' + label + ' ao Storage...');
+    await gmRequest({
+      method: 'PUT',
+      url: upload.url,
+      headers: { 'Content-Type': upload.contentType || blob.type },
+      data: blob
+    });
+    log('✓ ' + label + ' enviado (' + (blob.size / 1024).toFixed(1) + ' KB)', 'ok');
+  }
+
+  async function sendSnapshotToApi(opts, htmlBlob, manifestBlob) {
+    const token = document.getElementById('snap-token').value.trim();
+    if (!token) throw new Error('Informe o token de ingestão antes de enviar para a API.');
+
+    const payload = {
+      name: opts.name,
+      sourceUrl: location.href,
+      capturedAt: new Date().toISOString(),
+      extractorVersion: VERSION,
+      htmlBytes: htmlBlob.size,
+      manifestBytes: manifestBlob ? manifestBlob.size : null
+    };
+
+    log('Solicitando sessão de upload à API...');
+    const initialized = await apiPost('/api/snapshots/init', token, payload);
+    if (!initialized.snapshotId || !initialized.uploads || !initialized.uploads.html) {
+      throw new Error(initialized.message || initialized.error || 'A API não retornou os dados de upload.');
+    }
+
+    await uploadSignedFile(initialized.uploads.html, htmlBlob, 'HTML');
+    if (manifestBlob) {
+      await uploadSignedFile(initialized.uploads.manifest, manifestBlob, 'manifesto');
+    }
+
+    log('Confirmando snapshot na API...');
+    const completed = await apiPost('/api/snapshots/complete', token, {
+      snapshotId: initialized.snapshotId,
+      htmlUploaded: true,
+      manifestUploaded: Boolean(manifestBlob)
+    });
+
+    if (completed.status !== 'ready') {
+      throw new Error(completed.message || completed.error || 'A API não confirmou o snapshot.');
+    }
+    log('✓ Snapshot ' + initialized.snapshotId + ' salvo como ready.', 'ok');
+    return initialized.snapshotId;
+  }
+
   // ============ PIPELINE ============
   async function run() {
     const goBtn = document.getElementById('snap-go');
@@ -270,16 +367,33 @@
       css: document.getElementById('opt-css').checked,
       strip: document.getElementById('opt-strip').checked,
       canvas: document.getElementById('opt-canvas').checked,
-      manifest: document.getElementById('opt-manifest').checked
+      manifest: document.getElementById('opt-manifest').checked,
+      sendApi: document.getElementById('opt-api').checked,
+      localDownload: document.getElementById('opt-download').checked
     };
 
     try {
+      if (!opts.sendApi && !opts.localDownload) {
+        throw new Error('Ative o envio para API ou o download local.');
+      }
       const { html, manifest } = await capture(opts);
-      download(`${opts.name}.html`, html, 'text/html');
-      log(`💾 HTML salvo (${(new Blob([html]).size / 1024).toFixed(1)} KB)`, 'ok');
-      if (manifest) {
-        download(`${opts.name}.manifest.json`, JSON.stringify(manifest, null, 2), 'application/json');
-        log(`💾 Manifesto salvo (${manifest.forms.length} forms, ${manifest.buttons.length} botões)`, 'ok');
+      const htmlBlob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const manifestBlob = manifest
+        ? new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json;charset=utf-8' })
+        : null;
+
+      if (opts.localDownload) {
+        download(`${opts.name}.html`, htmlBlob, 'text/html');
+        log(`💾 HTML preparado para download (${(htmlBlob.size / 1024).toFixed(1)} KB)`, 'ok');
+        if (manifestBlob) {
+          download(`${opts.name}.manifest.json`, manifestBlob, 'application/json');
+          log(`💾 Manifesto preparado (${manifest.forms.length} forms, ${manifest.buttons.length} botões)`, 'ok');
+        }
+      }
+
+      if (opts.sendApi) {
+        const snapshotId = await sendSnapshotToApi(opts, htmlBlob, manifestBlob);
+        log('🌐 Envio concluído. ID: ' + snapshotId, 'ok');
       }
       log('✅ Pronto!', 'ok');
     } catch (e) {
