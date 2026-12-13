@@ -44,7 +44,11 @@ export default async function handler(req, res) {
       return sendJson(res, 400, { error: "invalid_source_url" });
     }
 
-    if (!validBytes(body.htmlBytes, true) || !validBytes(body.manifestBytes, false)) {
+    const hasManifest = Number.isSafeInteger(body.manifestBytes) &&
+      body.manifestBytes > 0 && body.manifestBytes <= MAX_FILE_BYTES;
+
+    if (!validBytes(body.htmlBytes, true) ||
+        (body.manifestBytes !== undefined && body.manifestBytes !== null && !hasManifest)) {
       return sendJson(res, 400, {
         error: "invalid_file_size",
         maxBytes: MAX_FILE_BYTES
@@ -60,7 +64,7 @@ export default async function handler(req, res) {
 
     const id = randomUUID();
     const htmlPath = `${id}/${name}.html`;
-    const manifestPath = validBytes(body.manifestBytes, false)
+    const manifestPath = hasManifest
       ? `${id}/${name}.manifest.json`
       : null;
 
