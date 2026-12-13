@@ -1,9 +1,24 @@
 import {
   authorize, getSupabaseConfig, handleOptions, readJson, requireMethod, sendJson, setCors
 } from "../../lib/http.js";
-import { findSnapshot, updateSnapshot } from "../../lib/supabase.js";
+import { findSnapshot, getObjectInfo, updateSnapshot } from "../../lib/supabase.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function verifyObject(path, expectedBytes) {
+  let info;
+  try {
+    info = await getObjectInfo(path);
+  } catch (error) {
+    if (error.upstreamStatus === 404 || error.upstreamStatus === 400) return false;
+    throw error;
+  }
+
+  const actualBytes = Number(
+    info?.size ?? info?.sizeInBytes ?? info?.metadata?.size ?? NaN
+  );
+  return Number.isNaN(actualBytes) || actualBytes === Number(expectedBytes);
+}
 
 export default async function handler(req, res) {
   setCors(res);
@@ -37,6 +52,18 @@ export default async function handler(req, res) {
         error: "uploads_incomplete",
         required: snapshot.manifest_path ? ["htmlUploaded", "manifestUploaded"] : ["htmlUploaded"]
       });
+    }
+
+    const htmlExists = await verifyObject(snapshot.html_path, snapshot.html_bytes);
+    if (!htmlExists) {
+      return sendJson(res, 409, { error: "html_upload_not_verified" });
+    }
+
+    if (snapshot.manifest_path) {
+      const manifestExists = await verifyObject(snapshot.manifest_path, snapshot.manifest_bytes);
+      if (!manifestExists) {
+        return sendJson(res, 409, { error: "manifest_upload_not_verified" });
+      }
     }
 
     await updateSnapshot(id, {
