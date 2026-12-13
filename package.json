@@ -1,0 +1,12 @@
+{
+  "name": "brsuper-snapshot",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "node --check api/health.js && node --check api/snapshots/init.js && node --check api/snapshots/complete.js && node --check lib/http.js && node --check lib/supabase.js"
+  }
+}
